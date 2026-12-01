@@ -335,9 +335,15 @@ points as `u` does; Python's `$` also matches before a final newline, which
 only widens. A client compiling without `u` may still reject one astral
 character where a wildcard, shorthand or negated class must match it (for
 example `^[\S]$`); `PortablePatternProjection` documents this accepted
-limitation. Keep canonical rejection checks separate from the
-intentionally reduced compact advertisement, and probe actual client renderers
-when changing schema representations.
+limitation. Canonical rejection checks stay on the canonical parser, but
+parity between the advertisement and runtime is asserted against the served
+`tools/list` (`tests/fixtures/servedToolCatalog.ts`), never a contract
+registered on a bare SDK server. `servedSchemaParity.test.ts` derives a
+violating value for every constrained field of every contract example, plus a
+seeded property over generated strings, and requires the served schema to
+reject it or the served description to name the rule. Its known gaps are listed
+by root cause, and an entry that stops matching fails the test. Probe actual
+client renderers when changing schema representations.
 
 The grammar rules are not evidence that an engine accepts a pattern.
 `npm run verify:advertised-schemas` lists tools from the built package's stdio
@@ -630,6 +636,9 @@ matching real-provider lane.
 | Client configuration or schema conversion | [Native client lane](client-verification.md)                  | Distinguish loopback models from live services               |
 | Agent investigation quality               | [Agent evaluation](#agent-evaluation-and-conformance-records) | Review transcript and scenario-specific evidence             |
 
+For a new ChatGPT Work build or a desktop-only report, use the
+[manual desktop check](client-verification.md#check-a-desktop-release).
+
 ### Provider-backed workflow verification
 
 For a new or changed provider-backed tool, select tests from the analyst's
@@ -774,7 +783,10 @@ an external oracle; comparing two paths through the same replacement algorithm
 does not preserve the old oracle. A negative probe inside a conditional or loop
 must assert that it ran. Check that the facts compared actually exist: `every`
 on an empty list, optional chaining, or comparing two missing values can pass
-without exercising the behavior. For a suspicious assertion, use an isolated
+without exercising the behavior. Call an MCP tool that the test uses as setup,
+such as `open_binary`, through `callOk` from `tests/support/mcp/toolResult.ts`:
+a refusal such as "nothing is open" also satisfies a later expected error,
+empty list, or null result. For a suspicious assertion, use an isolated
 controlled change that removes or alters the relevant fact; confirm the test
 fails at the intended assertion, then restore the change and rerun it.
 
@@ -974,7 +986,11 @@ To assert that a POSIX process or process group has stopped, use
 `processHasStopped` or `processGroupHasStopped` from
 `tests/support/process/observePosixProcess.ts`, not signal 0. Signal 0 still
 reaches a zombie, and an orphan stays one wherever PID 1 does not reap it, as in
-a container started without an init process.
+a container started without an init process. For the opposite claim, that a
+process REA must not signal is still running, use `expectProcessRunning` from
+the same module. Assert a removed path with `expectRemoved` from
+`tests/support/expectRemoved.ts`, which fails when no path was recorded;
+`access(list[0] ?? "")` passes then, because an empty path is also ENOENT.
 
 | Scenario                                                                                | Assertion and control                                                                                                                                                                                                                                                                     |
 | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
