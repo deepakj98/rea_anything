@@ -1,3 +1,4 @@
+import { cancelledToolCall } from "../../support/mcp/cancelledToolCall.js";
 import { expectInspectionHints } from "../../support/mcp/fileInspection.js";
 import { pythonWheelSchema } from "../../../src/domain/python/wheel.js";
 import { budgetedSummaryOf } from "../../fixtures/mcpClientProjection.js";
@@ -9,20 +10,27 @@ import { closedAfterTest } from "../../support/closedAfterTest.js";
 import { PYTHON_WHEEL_TOOL_CONTRACTS } from "../../../src/contracts/python/pythonWheelToolContracts.js";
 import { contractNamed } from "../../../src/cli/contractCliDescription.js";
 import { createServer } from "../../../src/server/createServer.js";
+import { sha256Hex } from "../../../src/kernel/sha256Hex.js";
+import { ToolResultDelivery } from "../../../src/server/ToolResultDelivery.js";
 import { createTestBinarySession } from "../../fixtures/binarySession.js";
-import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
+import {
+  parseCancelledMcpDelivery,
+  parseMcpToolError,
+} from "../../fixtures/mcpToolError.js";
 import {
   PYTHON_WHEEL_FIXTURE_DIST_INFO,
   PYTHON_WHEEL_FIXTURE_NAME,
   pythonWheelFixture,
 } from "../../../src/python/PythonWheel.fixture.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
-import { mcpTest, type TestMcp } from "../../support/mcp/mcpFixture.js";
+import {
+  callStructured,
+  mcpTest,
+  type TestMcp,
+} from "../../support/mcp/mcpFixture.js";
 import { testDeliveryEnvironment } from "../../support/completeEvidenceByDefault.js";
 import { parseEvidence } from "../../../src/domain/evidence.js";
 import { isRecord } from "../../../src/kernel/isRecord.js";
-import { phaseArrival, settledCause } from "../../support/lifecycleHarness.js";
-import { observeToolCall } from "../../support/mcpToolCallObserver.js";
 
 const wheelContract = contractNamed(
   PYTHON_WHEEL_TOOL_CONTRACTS,
@@ -180,6 +188,88 @@ mcpTest(
 );
 
 mcpTest(
+  "stops reconciling wheel RECORD rows when the MCP caller cancels",
+  async ({ mcp }) => {
+    const owner = closedAfterTest(session());
+    const client = await mcp.connect(
+      createServer({ kind: "session", session: owner }),
+    );
+    const count = 768;
+    const paths = Array.from(
+      { length: count },
+      (_, i) => `demo_pkg/missing-${i}.py`,
+    );
+    const candidates = new Set(paths);
+    const bytes = await pythonWheelFixture({
+      record: paths.map((path) => `${path},,\n`).join(""),
+    });
+    const path = join(
+      await createTestTempDirectory("rea-wheel-record-cancel-"),
+      PYTHON_WHEEL_FIXTURE_NAME,
+    );
+    await writeFile(path, bytes);
+
+    const recordIds = () =>
+      owner.recordsForAnalysis().map(({ evidence_id }) => evidence_id);
+    const before = recordIds();
+    const request = {
+      name: "inspect_python_wheel",
+      arguments: { path, detail: "complete", max_verified_bytes: 0 },
+    };
+    const cancelled = cancelledToolCall(client, request);
+    const delivery = vi.spyOn(
+      ToolResultDelivery.prototype,
+      "toPartialErrorToolResult",
+    );
+    const visited = new Set<string>();
+    const add = Set.prototype.add;
+    const scan = vi.spyOn(Set.prototype, "add").mockImplementation(function (
+      this: Set<unknown>,
+      value: unknown,
+    ) {
+      if (typeof value === "string" && candidates.has(value)) {
+        if (visited.size === 0) {
+          cancelled.cancelNextTurn();
+        }
+        add.call(visited, value);
+      }
+      return add.call(this, value);
+    });
+    const restore = () => {
+      scan.mockRestore();
+      delivery.mockRestore();
+    };
+    onTestFinished(restore);
+
+    await cancelled.run();
+    const [prepared] = delivery.mock.results;
+    restore();
+    expect.soft(visited.size).toBeLessThan(count);
+    expect(cancelled.replies).toHaveLength(0);
+    expect(recordIds()).toEqual(before);
+    if (prepared?.type !== "return")
+      throw new Error("Expected cancellation delivery");
+    const error = parseCancelledMcpDelivery(await prepared.value);
+    expect(error.details?.partial_observation).toEqual({
+      kind: "file-snapshot-hash",
+      path,
+      sha256: sha256Hex(bytes),
+      bytes: bytes.length,
+    });
+    await expect(client.ping()).resolves.toEqual({});
+
+    const result = completeWheelEvidenceSchema.parse(
+      await callStructured(client, request.name, request.arguments),
+    ).normalized_result;
+    expect(result.record).toMatchObject({
+      rows: count,
+      rows_without_member: paths,
+      rows_without_member_omitted: 0,
+    });
+  },
+);
+
+mcpTest(
   "stops scanning retained wheel contents when a summary is cancelled",
   async ({ mcp }) => {
     const owner = closedAfterTest(session());
@@ -219,10 +309,7 @@ mcpTest(
         view: { kind: "summary" },
       },
     };
-    const controller = new AbortController();
-    const reason = new Error("cancel retained wheel summary");
-    const queued = phaseArrival();
-    const observed = observeToolCall(request.name, { kind: "none" });
+    const cancelled = cancelledToolCall(client, request);
     const sampleIndexes = [
       0,
       Math.floor(contents.length / 2),
@@ -237,8 +324,7 @@ mcpTest(
     let visited = 0;
     const visit = () => {
       if (++visited !== 1) return;
-      setImmediate(() => controller.abort(reason));
-      queued.arrive();
+      cancelled.cancelNextTurn();
     };
     const filterRows = Array.prototype.filter;
     const filter = vi
@@ -266,28 +352,14 @@ mcpTest(
         return iterator;
       });
     onTestFinished(() => {
-      controller.abort();
       filter.mockRestore();
       values.mockRestore();
-      observed.restore();
     });
-    const pending = settledCause(
-      client.callTool(request, { signal: controller.signal }),
-    );
-    await queued.reached(pending, "cancel during wheel contents scan");
-    expect(await pending).toMatchObject({
-      code: "REQUEST_TIMEOUT",
-      message: expect.stringContaining(reason.message),
-    });
-    await observed.settled(
-      new Promise<never>(() => undefined),
-      "wheel summary cancellation",
-    );
-    observed.restore();
+    await cancelled.run();
     values.mockRestore();
     filter.mockRestore();
     expect.soft(visited).toBeLessThan(contents.length);
-    expect.soft(observed.replies).toEqual([]);
+    expect.soft(cancelled.replies).toEqual([]);
     expect(recordIds()).toEqual(before);
     await expect(client.ping()).resolves.toEqual({});
 
